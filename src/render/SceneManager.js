@@ -1250,19 +1250,44 @@ export class SceneManager {
   }
 
   _updateCameraFraming(width, height) {
-    const aspect = width / Math.max(1, height);
-    // Board + Hold/Next spans roughly [-9.4, 9.4] horizontally and [-10.8, 10.8] vertically
-    const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
-    const halfVert = 11.4;
-    const distForHeight = halfVert / Math.tan(vFovRad * 0.5);
+    const safeWidth = Math.max(1, width);
+    const safeHeight = Math.max(320, height);
+    const aspect = safeWidth / Math.max(1, height);
 
-    const hFovHalfTan = Math.tan(vFovRad * 0.5) * aspect;
+    const isCoarse =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const isCompact = safeWidth <= 900 || isCoarse;
+
+    // Reserve exact screen space for top HUD and bottom Overdrive / Touch Controls
+    const topPx = safeWidth <= 640 ? 118 : 78;
+    const bottomPx = isCompact ? 196 : 118;
+    const topFrac = Math.min(0.24, topPx / safeHeight);
+    const bottomFrac = Math.min(0.36, bottomPx / safeHeight);
+    const safeVertFrac = Math.max(0.42, 1 - topFrac - bottomFrac);
+
+    const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const halfTan = Math.tan(vFovRad * 0.5);
+
+    // Total board height including top bar & bottom pedestal (~22.6 units)
+    const halfVert = (22.6 / safeVertFrac) * 0.5;
+    const distForHeight = halfVert / halfTan;
+
+    // Board + Hold/Next spans roughly [-9.6, 9.6] horizontally
+    const hFovHalfTan = halfTan * aspect;
     const halfHoriz = aspect < 0.9 ? 9.6 : 10.2;
     const distForWidth = halfHoriz / Math.max(0.18, hFovHalfTan);
 
     const zDist = Math.max(28.5, distForHeight, distForWidth);
-    const yOffset = aspect < 0.78 ? -0.4 : 0.35;
-    this._baseCameraPos.set(0, yOffset, zDist);
+
+    // Shift camera target so the board center (Y = -0.1) sits at the midpoint of the HUD safe zone
+    const visibleH = 2 * zDist * halfTan;
+    const safeCenterFrac = topFrac + safeVertFrac * 0.5;
+    const targetY = -0.1 - (0.5 - safeCenterFrac) * visibleH;
+
+    this._cameraTarget.set(0, targetY, 0);
+    this._baseCameraPos.set(0, targetY + (isCompact ? 0.15 : 0.4), zDist);
   }
 
   _updateCascade(dt) {
