@@ -5,8 +5,40 @@
 
 export const SETTINGS_STORAGE_KEY = 'neon_tetris_settings_v1';
 
+/** Ordered list of rebindable input actions. */
+export const KEY_ACTIONS = Object.freeze([
+  'moveLeft', 'moveRight', 'softDrop', 'hardDrop', 'rotateCW', 'rotateCCW', 'hold',
+  'pause', 'mute', 'bomb', 'laser', 'chrono', 'gravity',
+]);
+
+/** Default KeyboardEvent.code bindings per action. */
+export const DEFAULT_KEY_BINDINGS = Object.freeze({
+  moveLeft: Object.freeze(['ArrowLeft', 'KeyA']),
+  moveRight: Object.freeze(['ArrowRight', 'KeyD']),
+  softDrop: Object.freeze(['ArrowDown', 'KeyS']),
+  hardDrop: Object.freeze(['Space']),
+  rotateCW: Object.freeze(['ArrowUp', 'KeyW', 'KeyX']),
+  rotateCCW: Object.freeze(['KeyZ']),
+  hold: Object.freeze(['KeyC', 'ShiftLeft', 'ShiftRight']),
+  pause: Object.freeze(['Escape', 'KeyP']),
+  mute: Object.freeze(['KeyM']),
+  bomb: Object.freeze(['KeyB']),
+  laser: Object.freeze(['KeyE']),
+  chrono: Object.freeze(['KeyQ']),
+  gravity: Object.freeze(['KeyF']),
+});
+
+/** @returns {Record<string, string[]>} Mutable deep copy of key bindings. */
+function cloneBindings(bindings) {
+  const out = {};
+  for (const action of KEY_ACTIONS) {
+    out[action] = [...(bindings[action] || [])];
+  }
+  return out;
+}
+
 export const DEFAULT_SETTINGS = Object.freeze({
-  quality: 'high',
+  quality: 'auto',
   masterVolume: 80,
   bgmVolume: 65,
   sfxVolume: 85,
@@ -16,9 +48,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   ghostPiece: true,
   theme: 'cyber-neon',
   language: 'tr',
+  dasMs: 140,
+  arrMs: 32,
+  keyBindings: DEFAULT_KEY_BINDINGS,
+  lastMode: 'overdrive',
+  playerName: '',
 });
 
-const VALID_QUALITIES = new Set(['low', 'medium', 'high']);
+const VALID_QUALITIES = new Set(['auto', 'low', 'medium', 'high']);
+const VALID_MODES = new Set(['overdrive', 'classic', 'sprint']);
+const MAX_PLAYER_NAME = 20;
+const MAX_KEYS_PER_ACTION = 4;
 const VALID_THEMES = new Set(['cyber-neon', 'emerald-matrix', 'solar-flare']);
 const VALID_LANGUAGES = new Set(['tr', 'en']);
 
@@ -26,6 +66,50 @@ function clampVolume(value, fallback) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+/**
+ * Validates a key-binding object. Each action falls back to its defaults when
+ * missing or invalid; codes are deduplicated and capped per action.
+ * @param {*} raw
+ * @returns {Record<string, string[]>}
+ */
+function sanitizeKeyBindings(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const action of KEY_ACTIONS) {
+    const list = src[action];
+    if (!Array.isArray(list)) {
+      out[action] = [...DEFAULT_KEY_BINDINGS[action]];
+      continue;
+    }
+    const codes = [];
+    for (const code of list) {
+      if (typeof code !== 'string') continue;
+      const trimmed = code.trim();
+      if (!trimmed || trimmed.length > 32 || codes.includes(trimmed)) continue;
+      codes.push(trimmed);
+      if (codes.length >= MAX_KEYS_PER_ACTION) break;
+    }
+    out[action] = codes.length > 0 ? codes : [...DEFAULT_KEY_BINDINGS[action]];
+  }
+  return out;
+}
+
+function sanitizePlayerName(value) {
+  if (typeof value !== 'string') return DEFAULT_SETTINGS.playerName;
+  let clean = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code > 0x1f && code !== 0x7f) clean += ch;
+  }
+  return clean.trim().slice(0, MAX_PLAYER_NAME).trim();
 }
 
 function sanitizeSettings(raw) {
@@ -41,7 +125,24 @@ function sanitizeSettings(raw) {
     ghostPiece: typeof src.ghostPiece === 'boolean' ? src.ghostPiece : DEFAULT_SETTINGS.ghostPiece,
     theme: VALID_THEMES.has(src.theme) ? src.theme : DEFAULT_SETTINGS.theme,
     language: VALID_LANGUAGES.has(src.language) ? src.language : DEFAULT_SETTINGS.language,
+    dasMs: clampNumber(src.dasMs, 50, 300, DEFAULT_SETTINGS.dasMs),
+    arrMs: clampNumber(src.arrMs, 0, 100, DEFAULT_SETTINGS.arrMs),
+    keyBindings: sanitizeKeyBindings(src.keyBindings),
+    lastMode: VALID_MODES.has(src.lastMode) ? src.lastMode : DEFAULT_SETTINGS.lastMode,
+    playerName: sanitizePlayerName(src.playerName),
   };
+}
+
+function defaultSettingsCopy() {
+  return { ...DEFAULT_SETTINGS, keyBindings: cloneBindings(DEFAULT_KEY_BINDINGS) };
+}
+
+function valuesEqual(a, b) {
+  if (a === b) return true;
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+  return false;
 }
 
 function getStorage() {
@@ -64,14 +165,14 @@ export class SettingsManager {
 
   _load() {
     const storage = getStorage();
-    if (!storage) return { ...DEFAULT_SETTINGS };
+    if (!storage) return defaultSettingsCopy();
     try {
       const raw = storage.getItem(this._storageKey);
-      if (!raw) return { ...DEFAULT_SETTINGS };
+      if (!raw) return defaultSettingsCopy();
       const parsed = JSON.parse(raw);
       return sanitizeSettings(parsed);
     } catch {
-      return { ...DEFAULT_SETTINGS };
+      return defaultSettingsCopy();
     }
   }
 
@@ -101,7 +202,7 @@ export class SettingsManager {
    * @returns {typeof DEFAULT_SETTINGS}
    */
   get() {
-    return { ...this._settings };
+    return { ...this._settings, keyBindings: cloneBindings(this._settings.keyBindings) };
   }
 
   /**
@@ -131,7 +232,7 @@ export class SettingsManager {
 
     let changed = false;
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
-      if (next[key] !== this._settings[key]) {
+      if (!valuesEqual(next[key], this._settings[key])) {
         changed = true;
         break;
       }
@@ -151,7 +252,7 @@ export class SettingsManager {
    */
   reset() {
     const prev = this.get();
-    this._settings = { ...DEFAULT_SETTINGS };
+    this._settings = defaultSettingsCopy();
     this._save();
     this._notify(prev);
     return this.get();

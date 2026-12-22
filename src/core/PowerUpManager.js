@@ -229,6 +229,7 @@ export class PowerUpManager {
     engine.emit('powerUpTriggered', {
       type: 'bomb',
       source,
+      count,
       affectedCells,
       rows,
       center: { col: clampedCol, row: clampedRow }
@@ -257,12 +258,19 @@ export class PowerUpManager {
     for (let r = totalRows - LASER_ROWS; r < totalRows; r++) {
       engine.board[r] = new Array(totalCols).fill(null);
     }
+    // Keep queued block-trigger coordinates aligned with the shifted board
+    if (typeof engine.notifyRowsRemoved === 'function') {
+      const removed = [];
+      for (let r = 0; r < LASER_ROWS; r++) removed.push(r);
+      engine.notifyRowsRemoved(removed);
+    }
 
     engine.score += LASER_BASE_SCORE + LASER_SCORE_PER_CELL * affectedCells.length;
 
     engine.emit('powerUpTriggered', {
       type: 'laser',
       source,
+      count: affectedCells.length,
       affectedCells,
       rows: [0, 1, 2],
       center: { col: (totalCols - 1) / 2, row: 1 }
@@ -281,6 +289,7 @@ export class PowerUpManager {
     engine.emit('powerUpTriggered', {
       type: 'chrono',
       source,
+      count: 0,
       affectedCells: [],
       rows: [],
       center: { col: (totalCols - 1) / 2, row: 10 },
@@ -292,7 +301,8 @@ export class PowerUpManager {
 
   /**
    * Gravity Crush: collapses every floating cell in each column down to the lowest empty space,
-   * then checks for cascade line clears and combos.
+   * then checks for cascade line clears and combos. Cells of the falling active piece act as
+   * solid obstacles: blocks above it come to rest on top of it and never overlap it.
    * @private
    */
   _executeGravity(source, engine) {
@@ -301,9 +311,21 @@ export class PowerUpManager {
     const affectedCells = [];
     let movedCount = 0;
 
+    const obstacles = new Set();
+    const active = engine.getState().activePiece;
+    if (active) {
+      for (const cell of active.cells) {
+        obstacles.add(cell.row * totalCols + cell.col);
+      }
+    }
+
     for (let c = 0; c < totalCols; c++) {
       let writeRow = 0;
       for (let r = 0; r < totalRows; r++) {
+        if (obstacles.has(r * totalCols + c)) {
+          writeRow = r + 1;
+          continue;
+        }
         const cell = engine.board[r][c];
         if (cell !== null) {
           if (r !== writeRow) {
@@ -327,6 +349,7 @@ export class PowerUpManager {
     engine.emit('powerUpTriggered', {
       type: 'gravity',
       source,
+      count: movedCount,
       movedCount,
       affectedCells,
       rows,

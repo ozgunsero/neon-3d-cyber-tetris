@@ -113,6 +113,7 @@ export class ParticleSystem {
     this.debrisPerBlock = QUALITY_PRESETS.high.debrisPerBlock;
     this.sparksPerBlock = QUALITY_PRESETS.high.sparksPerBlock;
     this._limits = { ...QUALITY_PRESETS.high };
+    this.reducedMotion = false;
     this.setQuality(quality);
 
     // Initialize GPU-backed instanced pools and pooled composite effect groups
@@ -141,9 +142,40 @@ export class ParticleSystem {
     const key = QUALITY_PRESETS[quality] ? quality : 'high';
     const preset = QUALITY_PRESETS[key];
     this.quality = key;
-    this.debrisPerBlock = preset.debrisPerBlock;
-    this.sparksPerBlock = preset.sparksPerBlock;
-    this._limits = preset;
+    // Reduced motion keeps functional feedback but roughly halves particle density.
+    const factor = this.reducedMotion ? 0.5 : 1;
+    this.debrisPerBlock = Math.max(1, Math.round(preset.debrisPerBlock * factor));
+    this.sparksPerBlock = Math.max(1, Math.round(preset.sparksPerBlock * factor));
+    this._limits = {
+      ...preset,
+      extraLineSparks: Math.round(preset.extraLineSparks * factor),
+      maxDebris: Math.round(preset.maxDebris * factor),
+      maxSparks: Math.round(preset.maxSparks * factor),
+    };
+  }
+
+  /**
+   * Honors prefers-reduced-motion by lowering particle density.
+   * @param {boolean} reduced
+   */
+  setReducedMotion(reduced) {
+    const next = Boolean(reduced);
+    if (next === this.reducedMotion) return;
+    this.reducedMotion = next;
+    this.setQuality(this.quality);
+  }
+
+  /**
+   * @param {THREE.Texture} texture
+   * @returns {boolean} True when an active floating-text sprite still displays this texture.
+   * @private
+   */
+  _isTextTextureInUse(texture) {
+    for (let i = 0; i < this._floatingTexts.length; i++) {
+      const ft = this._floatingTexts[i];
+      if (ft.active && ft.mat.map === texture) return true;
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -765,7 +797,23 @@ export class ParticleSystem {
 
     let canvas;
     let texture;
+    let recycleKey = null;
     if (this._textCache.size >= TEXT_CACHE_MAX) {
+      // Recycle the least-recently-used entry that no live sprite is still showing.
+      for (const [cacheKey, cached] of this._textCache) {
+        if (!this._isTextTextureInUse(cached.texture)) {
+          recycleKey = cacheKey;
+          break;
+        }
+      }
+    }
+    if (recycleKey !== null) {
+      const recycled = this._textCache.get(recycleKey);
+      this._textCache.delete(recycleKey);
+      canvas = recycled.canvas;
+      texture = recycled.texture;
+    } else if (this._textCache.size >= TEXT_CACHE_MAX + POOL_LIMITS.floatingTexts) {
+      // Hard cap (unreachable in practice): reuse the oldest entry regardless.
       const oldestKey = this._textCache.keys().next().value;
       const recycled = this._textCache.get(oldestKey);
       this._textCache.delete(oldestKey);
@@ -1213,7 +1261,11 @@ export class ParticleSystem {
     slot.baseScale = scale;
     slot.aspect = entry.aspect;
 
-    slot.mat.map = entry.texture;
+    if (slot.mat.map !== entry.texture) {
+      // Program defines depend on map presence; recompile only on null <-> texture changes.
+      if (!slot.mat.map) slot.mat.needsUpdate = true;
+      slot.mat.map = entry.texture;
+    }
     slot.mat.opacity = 1;
 
     slot.sprite.position.set(slot.startX, slot.startY, slot.startZ);

@@ -20,8 +20,8 @@ export const SPRINT_TARGET = 40;
 /** @type {readonly TetrominoType[]} */
 export const TETROMINO_TYPES = Object.freeze(['I', 'O', 'T', 'S', 'Z', 'J', 'L']);
 
-const DAS_DELAY_SEC = 0.14;
-const ARR_INTERVAL_SEC = 0.032;
+const DEFAULT_DAS_SEC = 0.14;
+const DEFAULT_ARR_SEC = 0.032;
 const LOCK_DELAY_SEC = 0.5;
 const MAX_LOCK_RESETS = 15;
 const SOFT_DROP_MULTIPLIER = 20;
@@ -29,7 +29,27 @@ const POWERUP_SPAWN_CHANCE = 0.2;
 const MAX_UPDATE_SUBSTEP = 0.05;
 
 const LINE_BASE_SCORES = Object.freeze([0, 100, 300, 500, 800]);
+/** Guideline T-Spin scores indexed by lines cleared (0..3), before level multiplier. */
 const TSPIN_BASE_SCORES = Object.freeze([400, 800, 1200, 1600]);
+/** Guideline T-Spin Mini scores indexed by lines cleared (0..2). */
+const TSPIN_MINI_BASE_SCORES = Object.freeze([100, 200, 400]);
+/** Guideline Perfect Clear bonuses indexed by lines cleared (0..4). */
+const PERFECT_CLEAR_BONUS = Object.freeze([0, 800, 1200, 1800, 2000]);
+/** Maximum nesting depth of power-up chains (gravity -> cascade clear -> trigger ...). */
+const MAX_TRIGGER_CHAIN_DEPTH = 8;
+/** Hard safety cap on power-up triggers processed in one chain. */
+const MAX_TRIGGERS_PER_CHAIN = 64;
+
+/**
+ * Front-corner offsets (relative to T center) for each rotation; the T "points" toward them.
+ * @type {ReadonlyArray<ReadonlyArray<readonly [number, number]>>}
+ */
+const T_FRONT_CORNERS = Object.freeze([
+  [[-1, 1], [1, 1]],   // 0: points up
+  [[1, 1], [1, -1]],   // R: points right
+  [[-1, -1], [1, -1]], // 2: points down
+  [[-1, 1], [-1, -1]]  // L: points left
+]);
 
 /**
  * Tetromino cell offsets `[dx, dy]` in Y-up coordinates (`+dx` right, `+dy` up)
@@ -163,6 +183,36 @@ export class TetrisEngine {
     this._dasTimer = 0;
     this._arrTimer = 0;
     this._softDropping = false;
+
+    // Handling (seconds); configurable via setHandling()
+    this._dasSec = DEFAULT_DAS_SEC;
+    this._arrSec = DEFAULT_ARR_SEC;
+
+    /** @type {Array<{ type: string, col: number, row: number, depth: number }>} */
+    this._pendingTriggers = [];
+    this._processingTriggers = false;
+    this._triggerDepth = 0;
+  }
+
+  /**
+   * Updates DAS/ARR handling at runtime.
+   * @param {{ dasMs?: number, arrMs?: number }} handling `arrMs` 0 = instant shift to wall.
+   */
+  setHandling({ dasMs, arrMs } = {}) {
+    if (Number.isFinite(dasMs)) {
+      this._dasSec = Math.max(0, dasMs) / 1000;
+    }
+    if (Number.isFinite(arrMs)) {
+      this._arrSec = Math.max(0, arrMs) / 1000;
+    }
+  }
+
+  /**
+   * Returns current handling values in milliseconds.
+   * @returns {{ dasMs: number, arrMs: number }}
+   */
+  getHandling() {
+    return { dasMs: Math.round(this._dasSec * 1000), arrMs: Math.round(this._arrSec * 1000) };
   }
 
   /**
@@ -196,6 +246,9 @@ export class TetrisEngine {
 
     this.powerUpManager.reset();
     this._resetTimersAndInput();
+    this._pendingTriggers = [];
+    this._processingTriggers = false;
+    this._triggerDepth = 0;
 
     for (let i = 0; i < 3; i++) {
       this.nextQueue.push(this._drawFromBag());
@@ -235,7 +288,13 @@ export class TetrisEngine {
       this._heldLeft = false;
       this._heldRight = false;
       this._moveDir = 0;
+      this._dasTimer = 0;
+      this._arrTimer = 0;
       this._softDropping = false;
+    }
+    if (status === 'idle') {
+      this.activePiece = null;
+      this._pendingTriggers = [];
     }
     this.emit('stateChange', { status: this.status, mode: this.mode });
   }
@@ -487,9 +546,12 @@ export class TetrisEngine {
   /**
    * Scans the board for completed rows, removes them, updates score/combo/level/sprint,
    * emits `'lineClear'`, and triggers any cleared power-up blocks.
+   * @param {Object} [options]
+   * @param {'none'|'mini'|'full'} [options.tSpin='none'] T-Spin kind detected at lock time
+   *   (evaluated on the board BEFORE rows are removed). Cascade clears pass nothing.
    * @returns {number} Number of lines cleared.
    */
-  checkAndClearLines() {
+  checkAndClearLines({ tSpin = 'none' } = {}) {
     const fullRows = [];
     for (let r = 0; r < TOTAL_ROWS; r++) {
       if (this.board[r].every((cell) => cell !== null)) {
@@ -503,7 +565,10 @@ export class TetrisEngine {
 
     const clearedCells = [];
     const triggeredPowerUps = [];
-    for (const r of fullRows) {
+    for (let i = 0; i < fullRows.length; i++) {
+      const r = fullRows[i];
+      // Post-compaction row: the surviving row above slides into r - (full rows below r)
+      const postRow = r - i;
       for (let c = 0; c < BOARD_COLS; c++) {
         const cell = this.board[r][c];
         clearedCells.push({
@@ -513,7 +578,7 @@ export class TetrisEngine {
           powerUp: cell.powerUp
         });
         if (this.mode === 'overdrive' && cell.powerUp) {
-          triggeredPowerUps.push({ type: cell.powerUp, col: c, row: r });
+          triggeredPowerUps.push({ type: cell.powerUp, col: c, row: postRow, originalRow: r });
         }
       }
     }
@@ -530,17 +595,25 @@ export class TetrisEngine {
       compacted.push(new Array(BOARD_COLS).fill(null));
     }
     this.board = compacted;
+    this.notifyRowsRemoved(fullRows);
 
     const count = fullRows.length;
     const isTetris = count === 4;
-    const isTSpin = this._isTSpinLock();
+    const tSpinKind = tSpin === 'mini' || tSpin === 'full' ? tSpin : 'none';
+    const isTSpin = tSpinKind !== 'none';
     const isDifficult = isTetris || isTSpin;
 
-    let baseScore = isTSpin
-      ? (TSPIN_BASE_SCORES[Math.min(count, 3)] ?? LINE_BASE_SCORES[count])
-      : (LINE_BASE_SCORES[count] ?? 800);
+    let baseScore;
+    if (tSpinKind === 'mini' && count < TSPIN_MINI_BASE_SCORES.length) {
+      baseScore = TSPIN_MINI_BASE_SCORES[count];
+    } else if (isTSpin) {
+      baseScore = TSPIN_BASE_SCORES[Math.min(count, 3)];
+    } else {
+      baseScore = LINE_BASE_SCORES[count] ?? 800;
+    }
 
-    if (isDifficult && this.backToBack) {
+    const backToBackBonus = isDifficult && this.backToBack;
+    if (backToBackBonus) {
       baseScore = Math.round(baseScore * 1.5);
     }
     this.backToBack = isDifficult;
@@ -551,6 +624,11 @@ export class TetrisEngine {
     if (combo > 0) {
       scoreDelta += 50 * combo * this.level;
       this.maxCombo = Math.max(this.maxCombo, combo);
+    }
+
+    const perfectClear = this._isBoardEmpty();
+    if (perfectClear) {
+      scoreDelta += (PERFECT_CLEAR_BONUS[Math.min(count, 4)] ?? 0) * this.level;
     }
 
     this.score += scoreDelta;
@@ -577,6 +655,9 @@ export class TetrisEngine {
       scoreDelta,
       combo,
       backToBack: this.backToBack,
+      backToBackBonus,
+      tSpin: tSpinKind,
+      perfectClear,
       triggeredPowerUps
     });
 
@@ -590,6 +671,7 @@ export class TetrisEngine {
     if (this.mode === 'sprint' && this.lines >= SPRINT_TARGET) {
       this.status = 'won';
       this.activePiece = null;
+      this._pendingTriggers = [];
       this.emit('sprintWin', {
         sprintTimeMs: this.sprintTimeMs,
         score: this.score,
@@ -601,12 +683,94 @@ export class TetrisEngine {
     }
 
     if (this.status === 'playing' && triggeredPowerUps.length > 0) {
+      const depth = this._processingTriggers ? this._triggerDepth + 1 : 0;
       for (const pu of triggeredPowerUps) {
-        this.powerUpManager.triggerFromCell(pu.type, pu.col, pu.row, this);
+        this._pendingTriggers.push({ type: pu.type, col: pu.col, row: pu.row, depth });
       }
+      this._processTriggerQueue();
     }
 
     return count;
+  }
+
+  /**
+   * Re-maps queued power-up trigger rows after rows were removed from the board
+   * (line clear compaction or Orbital Laser shift).
+   * @param {number[]} removedRows Row indices (pre-removal coordinates) that were removed.
+   */
+  notifyRowsRemoved(removedRows) {
+    if (this._pendingTriggers.length === 0 || !Array.isArray(removedRows) || removedRows.length === 0) {
+      return;
+    }
+    for (const pu of this._pendingTriggers) {
+      let below = 0;
+      for (const r of removedRows) {
+        if (r < pu.row) below += 1;
+      }
+      pu.row = Math.max(0, pu.row - below);
+    }
+  }
+
+  /**
+   * Drains the power-up trigger queue iteratively (no unbounded recursion).
+   * Nested line clears caused by a trigger only enqueue; this outermost loop executes them.
+   * @private
+   */
+  _processTriggerQueue() {
+    if (this._processingTriggers) return;
+    this._processingTriggers = true;
+    let processed = 0;
+    try {
+      while (this._pendingTriggers.length > 0 && this.status === 'playing') {
+        const pu = this._pendingTriggers.shift();
+        if (pu.depth > MAX_TRIGGER_CHAIN_DEPTH || processed >= MAX_TRIGGERS_PER_CHAIN) {
+          continue;
+        }
+        processed += 1;
+        this._triggerDepth = pu.depth;
+        this.powerUpManager.triggerFromCell(pu.type, pu.col, pu.row, this);
+      }
+    } finally {
+      this._pendingTriggers = [];
+      this._processingTriggers = false;
+      this._triggerDepth = 0;
+    }
+    this._resolveActivePieceOverlap();
+  }
+
+  /**
+   * Ensures the active piece never overlaps settled blocks after a board mutation
+   * (power-up shifts, cascades). Lifts it upward until valid; Block Out if impossible.
+   * @returns {boolean} True if the piece is valid (or absent) afterwards.
+   */
+  _resolveActivePieceOverlap() {
+    const piece = this.activePiece;
+    if (!piece || this.status !== 'playing') return true;
+    if (this._canPlace(piece.type, piece.col, piece.row, piece.rotation)) return true;
+    for (let lift = 1; piece.row + lift < TOTAL_ROWS; lift++) {
+      if (this._canPlace(piece.type, piece.col, piece.row + lift, piece.rotation)) {
+        piece.row += lift;
+        this._lowestRow = Math.min(this._lowestRow, piece.row);
+        return true;
+      }
+    }
+    this.activePiece = null;
+    this._triggerGameOver();
+    return false;
+  }
+
+  /**
+   * @returns {boolean} True if no settled block remains on the board.
+   * @private
+   */
+  _isBoardEmpty() {
+    for (let r = 0; r < TOTAL_ROWS; r++) {
+      const row = this.board[r];
+      for (let c = 0; c < BOARD_COLS; c++) {
+        if (row[c] !== null) return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -618,7 +782,9 @@ export class TetrisEngine {
     if (this.status !== 'playing') {
       return false;
     }
-    return this.powerUpManager.activateManual(type, this);
+    const ok = this.powerUpManager.activateManual(type, this);
+    this._resolveActivePieceOverlap();
+    return ok;
   }
 
   /**
@@ -631,30 +797,22 @@ export class TetrisEngine {
     if (this.activePiece) {
       const { type, rotation, col, row, powerUps } = this.activePiece;
       const shape = TETROMINO_SHAPES[type][rotation];
-      const grounded = !this._canPlace(type, col, row - 1, rotation);
+      // Ghost computed once; grounded <=> ghost row equals current row.
+      const ghostY = this.getGhostY();
+      const grounded = ghostY === row;
       const lockRatio = grounded ? Math.min(1, this._lockTimer / LOCK_DELAY_SEC) : 0;
 
-      activePiece = {
-        type,
-        rotation,
-        col,
-        row,
-        cells: shape.map(([dx, dy], idx) => ({
-          col: col + dx,
-          row: row + dy,
-          powerUp: powerUps[idx]
-        })),
-        lockRatio
-      };
+      const cells = new Array(shape.length);
+      const ghostCells = new Array(shape.length);
+      for (let i = 0; i < shape.length; i++) {
+        const dx = shape[i][0];
+        const dy = shape[i][1];
+        cells[i] = { col: col + dx, row: row + dy, powerUp: powerUps[i] };
+        ghostCells[i] = { col: col + dx, row: ghostY + dy };
+      }
 
-      const ghostY = this.getGhostY();
-      ghostPiece = {
-        type,
-        cells: shape.map(([dx, dy]) => ({
-          col: col + dx,
-          row: ghostY + dy
-        }))
-      };
+      activePiece = { type, rotation, col, row, cells, lockRatio };
+      ghostPiece = { type, cells: ghostCells };
     }
 
     return {
@@ -699,10 +857,10 @@ export class TetrisEngine {
 
     // Horizontal DAS / ARR auto-shift
     if (this._moveDir !== 0) {
-      if (this._dasTimer < DAS_DELAY_SEC) {
+      if (this._dasTimer < this._dasSec) {
         this._dasTimer += dt;
-        if (this._dasTimer >= DAS_DELAY_SEC) {
-          this._arrTimer = this._dasTimer - DAS_DELAY_SEC;
+        if (this._dasTimer >= this._dasSec) {
+          this._arrTimer = this._dasTimer - this._dasSec;
           this._processArr();
         }
       } else {
@@ -755,12 +913,20 @@ export class TetrisEngine {
   }
 
   /**
-   * Fires ARR ticks while `_arrTimer >= ARR_INTERVAL_SEC`.
+   * Fires ARR ticks while `_arrTimer >= ARR interval`; ARR 0 shifts instantly to the wall.
    * @private
    */
   _processArr() {
-    while (this._arrTimer >= ARR_INTERVAL_SEC && this._moveDir !== 0) {
-      this._arrTimer -= ARR_INTERVAL_SEC;
+    if (this._arrSec <= 0) {
+      this._arrTimer = 0;
+      let guard = BOARD_COLS;
+      while (this._moveDir !== 0 && guard-- > 0 && this.move(this._moveDir)) {
+        // shift until blocked
+      }
+      return;
+    }
+    while (this._arrTimer >= this._arrSec && this._moveDir !== 0) {
+      this._arrTimer -= this._arrSec;
       if (!this.move(this._moveDir)) {
         break;
       }
@@ -886,13 +1052,23 @@ export class TetrisEngine {
       return;
     }
 
-    const cleared = this.checkAndClearLines();
-    if (cleared === 0) {
-      this._comboCount = -1;
-    }
+    // Evaluate T-Spin on the board BEFORE any rows are removed.
+    const tSpin = this._detectTSpin(piece);
 
+    // The piece is now part of the board; power-ups triggered by this clear must not see it.
     this._holdUsed = false;
     this.activePiece = null;
+
+    const cleared = this.checkAndClearLines({ tSpin });
+    if (cleared === 0) {
+      this._comboCount = -1;
+      if (tSpin !== 'none' && this.status === 'playing') {
+        const base = tSpin === 'full' ? TSPIN_BASE_SCORES[0] : TSPIN_MINI_BASE_SCORES[0];
+        const scoreDelta = base * this.level;
+        this.score += scoreDelta;
+        this.emit('tSpin', { kind: tSpin, scoreDelta });
+      }
+    }
 
     if (this.status === 'playing') {
       this._spawnNextPiece();
@@ -978,30 +1154,32 @@ export class TetrisEngine {
   }
 
   /**
-   * Checks 3-corner rule to detect whether the just-locked piece was a T-Spin.
-   * @returns {boolean}
+   * Guideline T-Spin detection (3-corner rule) for a piece whose cells are already on the board.
+   * Full T-Spin when both front corners are occupied or the last rotation used the 5th kick
+   * (index 4); otherwise T-Spin Mini.
+   * @param {{ type: string, col: number, row: number, rotation: number }|null} piece
+   * @returns {'none'|'mini'|'full'}
    * @private
    */
-  _isTSpinLock() {
-    const piece = this.activePiece;
+  _detectTSpin(piece) {
     if (!piece || piece.type !== 'T' || !this._lastMoveWasRotation) {
-      return false;
+      return 'none';
     }
     const cx = piece.col + 1;
     const cy = piece.row + 1;
-    const corners = [
-      [cx - 1, cy + 1],
-      [cx + 1, cy + 1],
-      [cx - 1, cy - 1],
-      [cx + 1, cy - 1]
-    ];
+    const isBlocked = (c, r) =>
+      c < 0 || c >= BOARD_COLS || r < 0 || r >= TOTAL_ROWS || this.board[r][c] !== null;
+
     let occupied = 0;
-    for (const [c, r] of corners) {
-      if (c < 0 || c >= BOARD_COLS || r < 0 || r >= TOTAL_ROWS || this.board[r][c] !== null) {
-        occupied += 1;
-      }
+    for (const [dx, dy] of [[-1, 1], [1, 1], [-1, -1], [1, -1]]) {
+      if (isBlocked(cx + dx, cy + dy)) occupied += 1;
     }
-    return occupied >= 3;
+    if (occupied < 3) return 'none';
+
+    const front = T_FRONT_CORNERS[piece.rotation];
+    const frontBoth = front.every(([dx, dy]) => isBlocked(cx + dx, cy + dy));
+    if (frontBoth || this._lastKickIndex === 4) return 'full';
+    return 'mini';
   }
 
   /**

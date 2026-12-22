@@ -1,0 +1,20 @@
+{
+  "name": "Neon 3D Cyber-Tetris: Ultimate Overdrive Edition",
+  "short_name": "Cyber-Tetris",
+  "description": "Neon 3D Cyber-Tetris — Three.js WebGL 3D arcade puzzle game.",
+  "lang": "tr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#050814",
+  "background_color": "#050814",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

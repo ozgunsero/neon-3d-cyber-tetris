@@ -10,6 +10,9 @@ import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 export const BOARD_COLS = 10;
 export const BOARD_ROWS = 20;
+/** Hidden spawn buffer rows above the visible field (matches engine BUFFER_ROWS). */
+export const BUFFER_ROWS = 4;
+const RENDER_ROWS = BOARD_ROWS + BUFFER_ROWS;
 
 export const THEMES = {
   'cyber-neon': {
@@ -141,10 +144,40 @@ const PREVIEW_SHAPES = {
 };
 
 const QUALITY_PRESETS = {
-  low: { bloomStrength: 0, bloomEnabled: false, maxDpr: 1.25, particleCount: 120 },
-  medium: { bloomStrength: 0.28, bloomEnabled: true, maxDpr: 1.5, particleCount: 320 },
-  high: { bloomStrength: 0.42, bloomEnabled: true, maxDpr: 2.0, particleCount: 650 },
+  low: { bloomStrength: 0, bloomEnabled: false, maxDpr: 1.25, particleCount: 120, msaa: 0 },
+  medium: { bloomStrength: 0.28, bloomEnabled: true, maxDpr: 1.5, particleCount: 320, msaa: 2 },
+  high: { bloomStrength: 0.42, bloomEnabled: true, maxDpr: 2.0, particleCount: 650, msaa: 4 },
 };
+const QUALITY_ORDER = ['low', 'medium', 'high'];
+
+// Adaptive 'auto' quality: sample FPS over windows and step down (never up) when slow.
+const AUTO_FPS_THRESHOLD = 45;
+const AUTO_SAMPLE_WINDOW_SEC = 3;
+const AUTO_WARMUP_SEC = 2.5;
+
+/**
+ * Picks an initial preset for quality 'auto' from coarse device heuristics.
+ * @returns {'low'|'medium'|'high'}
+ */
+function detectAutoQuality() {
+  if (typeof window === 'undefined') return 'high';
+  const nav = typeof navigator !== 'undefined' ? navigator : {};
+  const coarse =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const smallScreen = Math.min(window.innerWidth || 1280, window.innerHeight || 720) < 600;
+  const lowMemory = typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 4;
+  const fewCores = typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency <= 4;
+  const veryLowMemory = typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 2;
+  if (veryLowMemory || (coarse && (lowMemory || fewCores))) return 'low';
+  if (coarse || smallScreen || lowMemory || fewCores) return 'medium';
+  return 'high';
+}
+
+// Active (falling) piece uses dimmer emissive so bloom keeps its hue readable.
+const ACTIVE_SHELL_EMISSIVE = 0.12;
+const ACTIVE_CORE_EMISSIVE = 0.85;
+const LABEL_CANVAS_W = 512;
+const LABEL_CANVAS_H = 96;
 
 const ImpactPostShader = {
   uniforms: {
@@ -248,6 +281,24 @@ export class SceneManager {
     this._sharedPieceMats = {};
     this._sharedPowerUpMats = {};
     this._lockPulses = new Map(); // cellIdx -> { timer, duration, matIdx }
+    this._activePieceMats = {};
+    this._discLabels = { hold: 'HOLD', next: 'NEXT' };
+    this._discLayout = { x: 7.6, scale: 1, halfHoriz: 10.2 };
+
+    // Quality 'auto' state (resolved preset + adaptive FPS sampling)
+    this._autoQuality = detectAutoQuality();
+    this._fpsWindowTime = 0;
+    this._fpsWindowFrames = 0;
+    this._fpsWarmup = AUTO_WARMUP_SEC;
+    this._appliedMsaa = null;
+    /** @type {((quality: 'low'|'medium'|'high') => void) | null} */
+    this.onQualityChange = null;
+
+    // prefers-reduced-motion (live)
+    this.reducedMotion = false;
+    /** @type {((reduced: boolean) => void) | null} */
+    this.onReducedMotionChange = null;
+    this._setupReducedMotionQuery();
 
     const { width, height } = this._getContainerSize();
 
@@ -298,9 +349,12 @@ export class SceneManager {
     this._buildFloorGrid(theme);
     this._buildBackgroundParticles(theme);
     this._buildPedestals(theme);
+    this._buildDiscLabels();
 
     // Pooled Meshes
     this._buildPools();
+    this._layoutDiscs(width, height);
+    this._updateCameraFraming(width, height);
 
     // Apply initial settings cleanly
     this.applySettings(this.settings);
@@ -310,8 +364,105 @@ export class SceneManager {
     return THEMES[this.settings.theme] || THEMES['cyber-neon'];
   }
 
+  /**
+   * Resolves the effective preset key ('auto' maps to the detected/adapted preset).
+   * @returns {'low'|'medium'|'high'}
+   */
+  getEffectiveQuality() {
+    const q = this.settings.quality;
+    if (q === 'auto') return this._autoQuality;
+    return QUALITY_PRESETS[q] ? q : 'high';
+  }
+
   _getQualityPreset() {
-    return QUALITY_PRESETS[this.settings.quality] || QUALITY_PRESETS.high;
+    return QUALITY_PRESETS[this.getEffectiveQuality()];
+  }
+
+  _setupReducedMotionQuery() {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    try {
+      this._reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.reducedMotion = Boolean(this._reducedMotionMql.matches);
+      this._onReducedMotionMql = (e) => {
+        this.reducedMotion = Boolean(e.matches);
+        if (this.reducedMotion) {
+          this.trauma = 0;
+          this.hitStopTimer = 0;
+          this.chromaticPulse = 0;
+          this.flashPulse = 0;
+        }
+        this.onReducedMotionChange?.(this.reducedMotion);
+      };
+      if (typeof this._reducedMotionMql.addEventListener === 'function') {
+        this._reducedMotionMql.addEventListener('change', this._onReducedMotionMql);
+      } else if (typeof this._reducedMotionMql.addListener === 'function') {
+        this._reducedMotionMql.addListener(this._onReducedMotionMql);
+      }
+    } catch {
+      this._reducedMotionMql = null;
+    }
+  }
+
+  /** Applies MSAA sample count for the current preset (reallocates targets only on change). */
+  _applyMsaa() {
+    if (!this._renderTarget || !this.composer) return;
+    const samples = this.renderer.capabilities.isWebGL2 ? this._getQualityPreset().msaa : 0;
+    if (samples === this._appliedMsaa) return;
+    this._appliedMsaa = samples;
+    for (const rt of [this.composer.renderTarget1, this.composer.renderTarget2]) {
+      if (!rt || rt.samples === samples) continue;
+      rt.samples = samples;
+      rt.dispose();
+    }
+  }
+
+  /** Pushes the current quality preset to renderer, composer and background particles. */
+  _applyQualityPreset() {
+    const preset = this._getQualityPreset();
+    this._applyPixelRatio();
+    this.composer.setPixelRatio(this.renderer.getPixelRatio());
+    this._applyMsaa();
+    this.bloomPass.enabled = preset.bloomEnabled;
+    this.bloomPass.strength = preset.bloomStrength;
+    if (this._bgParticles) {
+      this._bgParticles.geometry.setDrawRange(0, preset.particleCount);
+    }
+  }
+
+  _resetFpsSampling() {
+    this._fpsWindowTime = 0;
+    this._fpsWindowFrames = 0;
+    this._fpsWarmup = AUTO_WARMUP_SEC;
+  }
+
+  /**
+   * Adaptive downgrade for quality 'auto'. Uses raw (unclamped) frame time.
+   * @param {number} rawDt
+   */
+  _sampleAutoQuality(rawDt) {
+    if (this.settings.quality !== 'auto' || this._autoQuality === 'low') return;
+    // Ignore stalls (tab switches, breakpoints) so they don't count as slowness.
+    if (!(rawDt > 0) || rawDt > 0.25) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (this._fpsWarmup > 0) {
+      this._fpsWarmup -= rawDt;
+      return;
+    }
+    this._fpsWindowTime += rawDt;
+    this._fpsWindowFrames += 1;
+    if (this._fpsWindowTime < AUTO_SAMPLE_WINDOW_SEC) return;
+
+    const fps = this._fpsWindowFrames / this._fpsWindowTime;
+    this._fpsWindowTime = 0;
+    this._fpsWindowFrames = 0;
+    if (fps >= AUTO_FPS_THRESHOLD) return;
+
+    const idx = QUALITY_ORDER.indexOf(this._autoQuality);
+    if (idx <= 0) return;
+    this._autoQuality = QUALITY_ORDER[idx - 1];
+    this._applyQualityPreset();
+    this._fpsWarmup = AUTO_WARMUP_SEC;
+    this.onQualityChange?.(this._autoQuality);
   }
 
   _getContainerSize() {
@@ -330,7 +481,8 @@ export class SceneManager {
   }
 
   _setupPostProcessing(width, height) {
-    const samples = this.renderer.capabilities.isWebGL2 ? 4 : 0;
+    const samples = this.renderer.capabilities.isWebGL2 ? this._getQualityPreset().msaa : 0;
+    this._appliedMsaa = samples;
     this._renderTarget = new THREE.WebGLRenderTarget(width, height, {
       type: THREE.HalfFloatType,
       samples,
@@ -461,6 +613,16 @@ export class SceneManager {
       });
       this._sharedPieceMats[type] = { shellMat, coreMat };
       this._materials.push(shellMat, coreMat);
+
+      // Dimmer variant for the falling piece: under bloom the full-intensity
+      // core washes to white; this keeps the piece hue recognizable.
+      const activeShell = shellMat.clone();
+      activeShell.emissiveIntensity = ACTIVE_SHELL_EMISSIVE;
+      activeShell.opacity = 0.86;
+      const activeCore = coreMat.clone();
+      activeCore.emissiveIntensity = ACTIVE_CORE_EMISSIVE;
+      this._activePieceMats[type] = { shellMat: activeShell, coreMat: activeCore };
+      this._materials.push(activeShell, activeCore);
     }
 
     // Fallback garbage/unknown material
@@ -815,6 +977,7 @@ export class SceneManager {
     this._nextAnchors = [];
     this._nextPieceGroups = [];
     const nextYs = [6.4, 2.9, -0.4];
+    this._nextBaseYs = nextYs;
     const nextScales = [0.58, 0.48, 0.48];
 
     for (let i = 0; i < 3; i++) {
@@ -842,6 +1005,117 @@ export class SceneManager {
     }
   }
 
+  _buildDiscLabels() {
+    this._labelSprites = {};
+    for (const key of ['hold', 'next']) {
+      const canvas = document.createElement('canvas');
+      canvas.width = LABEL_CANVAS_W;
+      canvas.height = LABEL_CANVAS_H;
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.minFilter = THREE.LinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+      const mat = new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      this._materials.push(mat);
+      const sprite = new THREE.Sprite(mat);
+      sprite.scale.set(3.2, 3.2 * (LABEL_CANVAS_H / LABEL_CANVAS_W), 1);
+      sprite.renderOrder = 5;
+      const anchor = key === 'hold' ? this._holdAnchor : this._nextAnchors[0];
+      sprite.position.set(0, 1.55, 0.2);
+      anchor.add(sprite);
+      this._labelSprites[key] = { canvas, texture, sprite };
+    }
+    this._drawDiscLabels();
+
+    // Redraw once web fonts are available so labels use the UI typeface.
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!this.isDisposed) this._drawDiscLabels();
+      }).catch(() => {});
+    }
+  }
+
+  _drawDiscLabels() {
+    if (!this._labelSprites) return;
+    const theme = this._getTheme();
+    this._tempColor.setHex(theme.gridPrimary);
+    const css = `#${this._tempColor.getHexString()}`;
+    for (const key of ['hold', 'next']) {
+      const entry = this._labelSprites[key];
+      const text = String(this._discLabels[key] ?? '').toLocaleUpperCase('tr-TR');
+      const ctx = entry.canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.clearRect(0, 0, LABEL_CANVAS_W, LABEL_CANVAS_H);
+      let px = 54;
+      const fontFor = (size) =>
+        `600 ${size}px "Chakra Petch", "Rajdhani", "Segoe UI", system-ui, sans-serif`;
+      ctx.font = fontFor(px);
+      const maxW = LABEL_CANVAS_W - 40;
+      const measured = ctx.measureText(text).width;
+      if (measured > maxW && measured > 0) {
+        px = Math.max(24, Math.floor(px * (maxW / measured)));
+        ctx.font = fontFor(px);
+      }
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = css;
+      ctx.shadowBlur = 10;
+      ctx.fillStyle = css;
+      ctx.globalAlpha = 0.92;
+      ctx.fillText(text, LABEL_CANVAS_W / 2, LABEL_CANVAS_H / 2);
+      ctx.globalAlpha = 1;
+      entry.texture.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Sets localized captions for the hold / next display discs.
+   * @param {{ hold?: string, next?: string }} labels
+   */
+  setDiscLabels(labels = {}) {
+    let changed = false;
+    for (const key of ['hold', 'next']) {
+      if (typeof labels[key] === 'string' && labels[key] !== this._discLabels[key]) {
+        this._discLabels[key] = labels[key];
+        changed = true;
+      }
+    }
+    if (changed) this._drawDiscLabels();
+  }
+
+  /**
+   * Pulls hold/next discs toward the board and shrinks them on narrow aspect ratios
+   * so they stay inside the visible frame on phones.
+   */
+  _layoutDiscs(width, height) {
+    const aspect = Math.max(1, width) / Math.max(1, height);
+    let layout;
+    if (aspect < 0.75) {
+      layout = { x: 6.55, scale: 0.72, halfHoriz: 8.0 };
+    } else if (aspect < 0.95) {
+      layout = { x: 7.05, scale: 0.86, halfHoriz: 8.9 };
+    } else {
+      layout = { x: 7.6, scale: 1, halfHoriz: 10.2 };
+    }
+    this._discLayout = layout;
+    if (!this._holdAnchor || !this._nextAnchors) return;
+    this._holdAnchor.position.x = -layout.x;
+    this._holdAnchor.scale.setScalar(layout.scale);
+    for (let i = 0; i < this._nextAnchors.length; i++) {
+      const anchor = this._nextAnchors[i];
+      anchor.position.x = layout.x;
+      anchor.scale.setScalar(layout.scale);
+      // Compress vertical spacing proportionally around the first disc.
+      const baseY = this._nextBaseYs[i];
+      anchor.position.y = this._nextBaseYs[0] + (baseY - this._nextBaseYs[0]) * layout.scale;
+    }
+  }
+
   _createBlockAssembly() {
     const group = new THREE.Group();
     const fallback = this._sharedPieceMats.I;
@@ -854,12 +1128,12 @@ export class SceneManager {
   }
 
   _buildPools() {
-    // 1. Board cell pool (200 slots)
+    // 1. Board cell pool (visible 20 rows + 4 buffer rows above the frame)
     this._boardPool = [];
-    for (let row = 0; row < BOARD_ROWS; row++) {
+    for (let row = 0; row < RENDER_ROWS; row++) {
       for (let col = 0; col < BOARD_COLS; col++) {
         const slot = this._createBlockAssembly();
-        slot.group.position.copy(this.cellToWorld(col, row));
+        this.cellToWorld(col, row, slot.group.position);
         this.boardGroup.add(slot.group);
         this._boardPool.push(slot);
       }
@@ -922,8 +1196,16 @@ export class SceneManager {
     }
   }
 
-  cellToWorld(col, row) {
-    return new THREE.Vector3(col - 4.5, row - 9.5, 0);
+  /**
+   * Converts board cell coordinates to world space.
+   * @param {number} col
+   * @param {number} row
+   * @param {THREE.Vector3} [target] Optional vector to write into (avoids allocation).
+   * @returns {THREE.Vector3}
+   */
+  cellToWorld(col, row, target) {
+    const out = target || new THREE.Vector3();
+    return out.set(col - 4.5, row - 9.5, 0);
   }
 
   getBoardBounds() {
@@ -938,7 +1220,7 @@ export class SceneManager {
   }
 
   addShake(trauma) {
-    if (!this.settings.cameraShake) {
+    if (!this.settings.cameraShake || this.reducedMotion) {
       this.trauma = 0;
       return;
     }
@@ -946,6 +1228,7 @@ export class SceneManager {
   }
 
   triggerHitStop(seconds) {
+    if (this.reducedMotion) return;
     this.hitStopTimer = Math.max(this.hitStopTimer, Math.max(0, seconds || 0));
   }
 
@@ -954,6 +1237,7 @@ export class SceneManager {
   }
 
   triggerChromaticFlash(strength = 1.0) {
+    if (this.reducedMotion) return;
     const s = Math.max(0, strength);
     this.chromaticPulse = Math.max(this.chromaticPulse, Math.min(2.2, s));
     this.flashPulse = Math.max(this.flashPulse, Math.min(1.4, s * 0.85));
@@ -966,7 +1250,7 @@ export class SceneManager {
       if (!c) continue;
       const col = c.col !== undefined ? c.col : c.x;
       const row = c.row !== undefined ? c.row : c.y;
-      if (col < 0 || col >= BOARD_COLS || row < 0 || row >= BOARD_ROWS) continue;
+      if (col < 0 || col >= BOARD_COLS || row < 0 || row >= RENDER_ROWS) continue;
       const idx = row * BOARD_COLS + col;
       const matIdx = idx % LOCK_PULSE_POOL_SIZE;
       this._lockPulses.set(idx, {
@@ -982,15 +1266,15 @@ export class SceneManager {
       active: true,
       board: board || null,
       particleSystem: particleSystem || null,
-      nextRow: BOARD_ROWS - 1,
+      nextRow: RENDER_ROWS - 1,
       timer: 0,
-      rowInterval: 1.4 / BOARD_ROWS,
+      rowInterval: 1.4 / RENDER_ROWS,
       clearedRows: new Set(),
     };
   }
 
-  _assignSlotMaterial(slot, type, overrideCoreMat = null) {
-    const matPair = this._sharedPieceMats[type] || this._sharedPieceMats.GARBAGE;
+  _assignSlotMaterial(slot, type, overrideCoreMat = null, matSet = this._sharedPieceMats) {
+    const matPair = matSet[type] || this._sharedPieceMats[type] || this._sharedPieceMats.GARBAGE;
     slot.type = type;
     if (slot.shell.material !== matPair.shellMat) {
       slot.shell.material = matPair.shellMat;
@@ -1043,7 +1327,7 @@ export class SceneManager {
     }
   }
 
-  syncState(state, _dt) {
+  syncState(state) {
     if (!state) return;
 
     if (state.level !== undefined) {
@@ -1082,7 +1366,7 @@ export class SceneManager {
     const board = state.board || state.grid;
     const clearedRows = this._cascadeState?.clearedRows;
     if (Array.isArray(board)) {
-      for (let row = 0; row < BOARD_ROWS; row++) {
+      for (let row = 0; row < RENDER_ROWS; row++) {
         const rowData = board[row];
         const rowCleared = clearedRows ? clearedRows.has(row) : false;
         for (let col = 0; col < BOARD_COLS; col++) {
@@ -1116,11 +1400,11 @@ export class SceneManager {
           const c = activeCells[i];
           const col = c.col !== undefined ? c.col : c.x;
           const row = c.row !== undefined ? c.row : c.y;
-          if (row >= 0 && row < BOARD_ROWS + 2) {
+          if (row >= 0 && row < RENDER_ROWS) {
             slot.group.visible = true;
             slot.group.position.set(col - 4.5, row - 9.5, 0);
             const cellType = c.type || activeType;
-            this._assignSlotMaterial(slot, cellType);
+            this._assignSlotMaterial(slot, cellType, null, this._activePieceMats);
             const puType = c.powerUp || c.powerup || activePiece?.powerUp || null;
             if (puType && i === 0) {
               placePowerUpMarker(col, row, puType, 0.02);
@@ -1160,7 +1444,7 @@ export class SceneManager {
           const c = ghostCells[i];
           const col = c.col !== undefined ? c.col : c.x;
           const row = c.row !== undefined ? c.row : c.y;
-          gSlot.visible = row >= 0 && row < BOARD_ROWS;
+          gSlot.visible = row >= 0 && row < RENDER_ROWS;
           gSlot.position.set(col - 4.5, row - 9.5, 0);
         } else {
           gSlot.visible = false;
@@ -1199,14 +1483,10 @@ export class SceneManager {
 
     // Update quality preset
     if (settings.quality !== undefined || prevQuality === this.settings.quality) {
-      const preset = this._getQualityPreset();
-      this._applyPixelRatio();
-      this.composer.setPixelRatio(this.renderer.getPixelRatio());
-      this.bloomPass.enabled = preset.bloomEnabled;
-      this.bloomPass.strength = preset.bloomStrength;
-      if (this._bgParticles) {
-        this._bgParticles.geometry.setDrawRange(0, preset.particleCount);
+      if (this.settings.quality === 'auto' && prevQuality !== 'auto') {
+        this._resetFpsSampling();
       }
+      this._applyQualityPreset();
     }
 
     // Update theme colors in-place (zero allocations)
@@ -1241,7 +1521,13 @@ export class SceneManager {
         pair.shellMat.color.setHex(hex);
         pair.shellMat.emissive.setHex(hex);
         pair.coreMat.emissive.setHex(hex);
+        const activePair = this._activePieceMats[type];
+        activePair.shellMat.color.setHex(hex);
+        activePair.shellMat.emissive.setHex(hex);
+        activePair.coreMat.emissive.setHex(hex);
       }
+
+      this._drawDiscLabels();
 
       for (const pu of POWERUP_TYPES) {
         this._sharedPowerUpMats[pu].emissive.setHex(theme.powerUpColors[pu]);
@@ -1270,13 +1556,14 @@ export class SceneManager {
     const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
     const halfTan = Math.tan(vFovRad * 0.5);
 
-    // Total board height including top bar & bottom pedestal (~22.6 units)
-    const halfVert = (22.6 / safeVertFrac) * 0.5;
+    // Total board height including top bar, bottom pedestal and the first
+    // two buffer rows above the frame (~23.6 units) so spawn/top-out stays visible
+    const halfVert = (23.6 / safeVertFrac) * 0.5;
     const distForHeight = halfVert / halfTan;
 
     // Board + Hold/Next spans roughly [-9.6, 9.6] horizontally
     const hFovHalfTan = halfTan * aspect;
-    const halfHoriz = aspect < 0.9 ? 9.6 : 10.2;
+    const halfHoriz = this._discLayout ? this._discLayout.halfHoriz : 10.2;
     const distForWidth = halfHoriz / Math.max(0.18, hFovHalfTan);
 
     const zDist = Math.max(28.5, distForHeight, distForWidth);
@@ -1284,7 +1571,7 @@ export class SceneManager {
     // Shift camera target so the board center (Y = -0.1) sits at the midpoint of the HUD safe zone
     const visibleH = 2 * zDist * halfTan;
     const safeCenterFrac = topFrac + safeVertFrac * 0.5;
-    const targetY = -0.1 - (0.5 - safeCenterFrac) * visibleH;
+    const targetY = 0.4 - (0.5 - safeCenterFrac) * visibleH;
 
     this._cameraTarget.set(0, targetY, 0);
     this._baseCameraPos.set(0, targetY + (isCompact ? 0.15 : 0.4), zDist);
@@ -1312,7 +1599,7 @@ export class SceneManager {
           if (c.particleSystem && typeof c.particleSystem.spawnBlockShatter === 'function') {
             const type = typeof cell === 'string' ? cell : cell?.type || slot.type || 'I';
             const hex = theme.pieceColors[type] || theme.gridPrimary;
-            c.particleSystem.spawnBlockShatter(this.cellToWorld(col, row), hex);
+            c.particleSystem.spawnBlockShatter(this.cellToWorld(col, row, this._tempVec3), hex);
           }
         }
       }
@@ -1368,6 +1655,7 @@ export class SceneManager {
 
     const safeDt = Math.min(Math.max(dt || 0, 0), 0.1);
     this.elapsed += safeDt;
+    this._sampleAutoQuality(dt);
 
     if (this.hitStopTimer > 0) {
       this.hitStopTimer = Math.max(0, this.hitStopTimer - safeDt);
@@ -1379,14 +1667,23 @@ export class SceneManager {
     this._particleUniforms.uTime.value = this.elapsed;
     this._particleUniforms.uLevel.value = this.level;
 
-    // Gentle pedestal rotations
-    const previewSpin = this.elapsed * 0.85;
-    this._holdPieceGroup.rotation.y = Math.sin(previewSpin * 0.7) * 0.35;
-    this._holdPieceGroup.position.y = Math.sin(this.elapsed * 2.1) * 0.08;
-    for (let i = 0; i < this._nextPieceGroups.length; i++) {
-      const g = this._nextPieceGroups[i];
-      g.rotation.y = Math.sin(previewSpin * 0.7 + i * 0.9) * 0.32;
-      g.position.y = Math.sin(this.elapsed * 2.1 + i * 1.1) * 0.07;
+    // Gentle pedestal rotations (idle sway disabled under reduced motion)
+    if (this.reducedMotion) {
+      this._holdPieceGroup.rotation.y = 0;
+      this._holdPieceGroup.position.y = 0;
+      for (let i = 0; i < this._nextPieceGroups.length; i++) {
+        this._nextPieceGroups[i].rotation.y = 0;
+        this._nextPieceGroups[i].position.y = 0;
+      }
+    } else {
+      const previewSpin = this.elapsed * 0.85;
+      this._holdPieceGroup.rotation.y = Math.sin(previewSpin * 0.7) * 0.35;
+      this._holdPieceGroup.position.y = Math.sin(this.elapsed * 2.1) * 0.08;
+      for (let i = 0; i < this._nextPieceGroups.length; i++) {
+        const g = this._nextPieceGroups[i];
+        g.rotation.y = Math.sin(previewSpin * 0.7 + i * 0.9) * 0.32;
+        g.position.y = Math.sin(this.elapsed * 2.1 + i * 1.1) * 0.07;
+      }
     }
 
     // Animate visible power-up markers
@@ -1442,7 +1739,7 @@ export class SceneManager {
 
     // Camera Shake (quadratic trauma decay)
     this.camera.position.copy(this._baseCameraPos);
-    if (this.settings.cameraShake && this.trauma > 0.001) {
+    if (this.settings.cameraShake && !this.reducedMotion && this.trauma > 0.001) {
       const shake = this.trauma * this.trauma;
       const t = this.elapsed * 42.0;
       const ox = (Math.sin(t * 1.13) + Math.cos(t * 2.71)) * 0.28 * shake;
@@ -1467,6 +1764,7 @@ export class SceneManager {
     const { width, height } = this._getContainerSize();
     this.camera.aspect = width / Math.max(1, height);
     this.camera.updateProjectionMatrix();
+    this._layoutDiscs(width, height);
     this._updateCameraFraming(width, height);
     this._applyPixelRatio();
     this.renderer.setSize(width, height);
@@ -1479,6 +1777,20 @@ export class SceneManager {
     this.isDisposed = true;
     this._cascadeState = null;
     this._lockPulses.clear();
+
+    if (this._reducedMotionMql && this._onReducedMotionMql) {
+      if (typeof this._reducedMotionMql.removeEventListener === 'function') {
+        this._reducedMotionMql.removeEventListener('change', this._onReducedMotionMql);
+      } else if (typeof this._reducedMotionMql.removeListener === 'function') {
+        this._reducedMotionMql.removeListener(this._onReducedMotionMql);
+      }
+    }
+    if (this._labelSprites) {
+      for (const key of Object.keys(this._labelSprites)) {
+        this._labelSprites[key].texture.dispose();
+      }
+      this._labelSprites = null;
+    }
 
     for (const g of this._geometries) {
       g.dispose();

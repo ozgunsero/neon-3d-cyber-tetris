@@ -4,7 +4,7 @@ import { PowerUpManager } from './core/PowerUpManager.js';
 import { SceneManager, THEMES } from './render/SceneManager.js';
 import { ParticleSystem } from './render/ParticleSystem.js';
 import { SoundEngine } from './audio/SoundEngine.js';
-import { SettingsManager } from './services/SettingsManager.js';
+import { SettingsManager, KEY_ACTIONS, DEFAULT_KEY_BINDINGS } from './services/SettingsManager.js';
 import { LeaderboardService } from './services/LeaderboardService.js';
 import { AchievementManager } from './services/AchievementManager.js';
 import { UIManager } from './ui/UIManager.js';
@@ -60,26 +60,57 @@ function clearResultTimer() {
   }
 }
 
+function getDefaultMode() {
+  return settingsManager.get().lastMode || 'overdrive';
+}
+
+function playCountdownTick(num) {
+  soundEngine.playSfx('countdown', { final: num === 1 });
+  settingsManager.vibrate(15);
+}
+
+/**
+ * Starts a fresh run. The engine is started then immediately paused so the board
+ * and first piece are visible during the 3-2-1 countdown while gravity and the
+ * sprint timer stay frozen; it resumes when the countdown completes.
+ * @param {'overdrive'|'classic'|'sprint'} [mode]
+ */
 function startNewGame(mode) {
   clearResultTimer();
   unlockAudio();
   particleSystem.clear();
-  engine.start(mode);
-  uiManager.showScreen('playing');
+  releaseAllKeyInputs();
+  engine.start(mode || getDefaultMode());
+  engine.pause();
+  uiManager.showAutoPausedHint?.(false);
+
   const state = enrichState(engine.getState());
   sceneManager.syncState(state, 0);
   uiManager.renderState(state);
-  soundEngine.setBgmState({
-    playing: true,
-    level: state.level,
-    chronoActive: state.chronoActive
+  soundEngine.setBgmState({ playing: false, level: state.level, chronoActive: false });
+
+  uiManager.startCountdown(playCountdownTick, () => {
+    if (engine.status !== 'paused') return;
+    uiManager.showScreen('playing');
+    engine.resume();
+    soundEngine.setBgmState({
+      playing: true,
+      level: engine.level,
+      chronoActive: powerUpManager.chronoRemaining > 0
+    });
   });
 }
 
-function pauseActiveGame() {
+/**
+ * Pauses the running match.
+ * @param {boolean} [auto=false] True when triggered by focus/visibility loss.
+ */
+function pauseActiveGame(auto = false) {
   if (engine.status !== 'playing') return;
+  releaseAllKeyInputs();
   engine.pause();
   uiManager.showScreen('paused');
+  uiManager.showAutoPausedHint?.(auto);
   soundEngine.setBgmState({
     playing: false,
     level: engine.level,
@@ -87,15 +118,25 @@ function pauseActiveGame() {
   });
 }
 
+/** Auto-pause on blur / tab hide; also interrupts a running countdown. */
+function autoPause() {
+  releaseAllKeyInputs();
+  if (engine.status === 'playing') {
+    pauseActiveGame(true);
+  } else if (engine.status === 'paused' && uiManager.currentScreen === 'countdown') {
+    uiManager.showScreen('paused');
+    uiManager.showAutoPausedHint?.(true);
+  }
+}
+
 function resumeFromPauseWithCountdown() {
   if (engine.status !== 'paused') return;
   unlockAudio();
+  uiManager.showAutoPausedHint?.(false);
   uiManager.startCountdown(
-    (num) => {
-      soundEngine.playSfx('countdown', { final: num === 1 });
-      settingsManager.vibrate(15);
-    },
+    playCountdownTick,
     () => {
+      if (engine.status !== 'paused') return;
       uiManager.showScreen('playing');
       engine.resume();
       soundEngine.setBgmState({
@@ -111,9 +152,7 @@ function handleEngineEvent(type, payload) {
   const settings = settingsManager.get();
   const theme = getCurrentThemeObj();
   const lang = settings.language || 'tr';
-  const state = engine.getState();
-
-  achievementManager.checkEvent(type, payload, state);
+  achievementManager.checkEvent(type, payload, enrichState(engine.getState()));
 
   switch (type) {
     case 'pieceMove':
@@ -181,6 +220,26 @@ function handleEngineEvent(type, payload) {
         }
       }
 
+      if (payload.tSpin === 'mini' || payload.tSpin === 'full') {
+        const tsPos = sceneManager.cellToWorld(4.5, Math.min(19, midRow + 2.6));
+        particleSystem.spawnFloatingText(
+          tsPos,
+          t(lang, payload.tSpin === 'full' ? 'tspin.full' : 'tspin.mini'),
+          '#c428ff',
+          payload.tSpin === 'full' ? 1.2 : 1.0
+        );
+        soundEngine.playSfx('rotate');
+      }
+
+      if (payload.perfectClear) {
+        const pcPos = sceneManager.cellToWorld(4.5, 9);
+        particleSystem.spawnShockwave(pcPos, theme.gridPrimary, 12);
+        particleSystem.spawnFloatingText(pcPos, t(lang, 'tspin.perfectClear'), '#ffffff', 1.3);
+        soundEngine.playSfx('achievement');
+        sceneManager.triggerChromaticFlash(1.0);
+        settingsManager.vibrate([30, 30, 60]);
+      }
+
       if (payload.combo >= 2) {
         const comboPos = sceneManager.cellToWorld(4.5, Math.min(18, midRow + 1.4));
         particleSystem.spawnFloatingText(
@@ -190,6 +249,22 @@ function handleEngineEvent(type, payload) {
           1.12
         );
       }
+      break;
+    }
+
+    case 'tSpin': {
+      const piece = engine.getState().activePiece;
+      const anchor = piece ? sceneManager.cellToWorld(piece.col, piece.row + 1.5) : sceneManager.cellToWorld(4.5, 12);
+      const label = t(lang, payload.kind === 'full' ? 'tspin.full' : 'tspin.mini');
+      particleSystem.spawnFloatingText(
+        anchor,
+        payload.scoreDelta > 0 ? `${label} +${payload.scoreDelta}` : label,
+        '#c428ff',
+        payload.kind === 'full' ? 1.1 : 0.95
+      );
+      soundEngine.playSfx('rotate');
+      soundEngine.playSfx('hold');
+      settingsManager.vibrate(20);
       break;
     }
 
@@ -325,6 +400,7 @@ uiManager = new UIManager(rootEl, {
     onStartGame: (mode) => startNewGame(mode),
     onPause: () => pauseActiveGame(),
     onResume: () => {
+      uiManager.showAutoPausedHint?.(false);
       engine.resume();
       soundEngine.setBgmState({
         playing: true,
@@ -332,15 +408,14 @@ uiManager = new UIManager(rootEl, {
         chronoActive: powerUpManager.chronoRemaining > 0
       });
     },
-    onCountdownTick: (n) => {
-      soundEngine.playSfx('countdown', { final: n === 1 });
-      settingsManager.vibrate(15);
-    },
-    onRestart: () => startNewGame(engine.mode || uiManager.selectedMode || 'overdrive'),
+    onCountdownTick: (n) => playCountdownTick(n),
+    onRestart: () => startNewGame(engine.mode || getDefaultMode()),
     onMainMenu: () => {
       clearResultTimer();
       particleSystem.clear();
-      engine.setStatus('menu');
+      releaseAllKeyInputs();
+      uiManager.showAutoPausedHint?.(false);
+      engine.setStatus('idle');
       soundEngine.setBgmState({ playing: false, level: 1, chronoActive: false });
       uiManager.showScreen('menu');
     },
@@ -385,22 +460,47 @@ uiManager = new UIManager(rootEl, {
 });
 
 sceneManager = new SceneManager(uiManager.getCanvasContainer(), settingsManager.get());
-particleSystem = new ParticleSystem(sceneManager.scene, settingsManager.get().quality);
+particleSystem = new ParticleSystem(sceneManager.scene, sceneManager.getEffectiveQuality());
 particleSystem.setCamera(sceneManager.camera);
+particleSystem.setReducedMotion(sceneManager.reducedMotion);
+sceneManager.onQualityChange = (quality) => particleSystem.setQuality(quality);
+sceneManager.onReducedMotionChange = (reduced) => particleSystem.setReducedMotion(reduced);
+
+function applyHandling(settings) {
+  if (typeof engine.setHandling === 'function') {
+    engine.setHandling({ dasMs: settings.dasMs, arrMs: settings.arrMs });
+  }
+}
+
+function applyDiscLabels(lang) {
+  sceneManager.setDiscLabels({
+    hold: t(lang, 'hud.holdLabel'),
+    next: t(lang, 'hud.nextLabel')
+  });
+}
 
 // Apply initial settings & subscribe to changes
 const initialSettings = settingsManager.get();
 soundEngine.applySettings(initialSettings);
 sceneManager.applySettings(initialSettings);
-particleSystem.setQuality(initialSettings.quality);
+particleSystem.setQuality(sceneManager.getEffectiveQuality());
+applyHandling(initialSettings);
+applyDiscLabels(initialSettings.language || 'tr');
 
 settingsManager.subscribe((nextSettings, prevSettings) => {
   soundEngine.applySettings(nextSettings);
   sceneManager.applySettings(nextSettings);
-  particleSystem.setQuality(nextSettings.quality);
+  particleSystem.setQuality(sceneManager.getEffectiveQuality());
 
+  if (nextSettings.dasMs !== prevSettings.dasMs || nextSettings.arrMs !== prevSettings.arrMs) {
+    applyHandling(nextSettings);
+  }
+  if (JSON.stringify(nextSettings.keyBindings) !== JSON.stringify(prevSettings.keyBindings)) {
+    rebuildKeyMap(nextSettings.keyBindings);
+  }
   if (nextSettings.language !== prevSettings.language) {
     uiManager.refreshTranslations();
+    applyDiscLabels(nextSettings.language || 'tr');
   }
   if (nextSettings.muted !== prevSettings.muted) {
     uiManager.renderState(enrichState(engine.getState()));
@@ -414,12 +514,45 @@ achievementManager.onUnlock((achievement) => {
   uiManager.showAchievementToast(achievement);
 });
 
-// Keyboard Controls
-const activeMovementKeys = new Set();
+// Keyboard Controls (driven by settings.keyBindings)
+/** @type {Map<string, string>} KeyboardEvent.code -> action */
+let keyActionMap = new Map();
+/** Codes currently held per continuous action. */
+const heldKeys = {
+  moveLeft: new Set(),
+  moveRight: new Set(),
+  softDrop: new Set()
+};
+
+function rebuildKeyMap(bindings) {
+  const next = new Map();
+  const src = bindings && typeof bindings === 'object' ? bindings : DEFAULT_KEY_BINDINGS;
+  for (const action of KEY_ACTIONS) {
+    const codes = Array.isArray(src[action]) ? src[action] : DEFAULT_KEY_BINDINGS[action];
+    for (const code of codes) {
+      // First action in KEY_ACTIONS order wins when a code is bound twice.
+      if (typeof code === 'string' && !next.has(code)) next.set(code, action);
+    }
+  }
+  keyActionMap = next;
+  releaseAllKeyInputs();
+}
+
+function releaseAllKeyInputs() {
+  const hadInput =
+    heldKeys.moveLeft.size > 0 || heldKeys.moveRight.size > 0 || heldKeys.softDrop.size > 0;
+  heldKeys.moveLeft.clear();
+  heldKeys.moveRight.clear();
+  heldKeys.softDrop.clear();
+  if (engine && (hadInput || engine.status === 'playing')) {
+    engine.setMoveInput(0, false);
+    engine.setSoftDrop(false);
+  }
+}
 
 function syncHorizontalFromKeys() {
-  const left = activeMovementKeys.has('ArrowLeft') || activeMovementKeys.has('KeyA');
-  const right = activeMovementKeys.has('ArrowRight') || activeMovementKeys.has('KeyD');
+  const left = heldKeys.moveLeft.size > 0;
+  const right = heldKeys.moveRight.size > 0;
   if (left && !right) {
     engine.setMoveInput(-1, true);
   } else if (right && !left) {
@@ -429,94 +562,74 @@ function syncHorizontalFromKeys() {
   }
 }
 
+function toggleMute() {
+  const cur = settingsManager.get();
+  settingsManager.set('muted', !cur.muted);
+}
+
+function handlePauseKey() {
+  if (uiManager.closeActiveModal()) return;
+  if (engine.status === 'playing') {
+    pauseActiveGame(false);
+  } else if (engine.status === 'paused' && uiManager.currentScreen === 'paused') {
+    resumeFromPauseWithCountdown();
+  }
+}
+
+rebuildKeyMap(settingsManager.get().keyBindings);
+
 window.addEventListener('keydown', (e) => {
+  if (uiManager.isCapturingKey) return;
   const tag = e.target?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
 
   unlockAudio();
 
-  if (e.code === 'KeyM') {
-    const cur = settingsManager.get();
-    settingsManager.set('muted', !cur.muted);
+  const action = keyActionMap.get(e.code);
+  if (!action) return;
+
+  if (action === 'mute') {
+    if (!e.repeat) toggleMute();
     return;
   }
 
-  if (e.code === 'Escape' || e.code === 'KeyP') {
-    if (uiManager.activeSubModal) {
-      uiManager._handleAction(
-        uiManager.activeSubModal === 'settings' ? 'close-settings' : 'close-submodal'
-      );
-      return;
-    }
-    if (engine.status === 'playing') {
-      e.preventDefault();
-      pauseActiveGame();
-    } else if (engine.status === 'paused' && uiManager.currentScreen === 'paused') {
-      e.preventDefault();
-      resumeFromPauseWithCountdown();
-    }
+  if (action === 'pause') {
+    e.preventDefault();
+    if (!e.repeat) handlePauseKey();
     return;
   }
 
   if (engine.status !== 'playing') return;
+  e.preventDefault();
+  if (e.repeat) return;
 
-  switch (e.code) {
-    case 'ArrowLeft':
-    case 'KeyA':
-      e.preventDefault();
-      if (!e.repeat) {
-        activeMovementKeys.add(e.code);
-        syncHorizontalFromKeys();
-      }
+  switch (action) {
+    case 'moveLeft':
+    case 'moveRight':
+      heldKeys[action].add(e.code);
+      syncHorizontalFromKeys();
       break;
-    case 'ArrowRight':
-    case 'KeyD':
-      e.preventDefault();
-      if (!e.repeat) {
-        activeMovementKeys.add(e.code);
-        syncHorizontalFromKeys();
-      }
+    case 'softDrop':
+      heldKeys.softDrop.add(e.code);
+      engine.setSoftDrop(true);
       break;
-    case 'ArrowDown':
-    case 'KeyS':
-      e.preventDefault();
-      if (!e.repeat) engine.setSoftDrop(true);
+    case 'hardDrop':
+      engine.hardDrop();
       break;
-    case 'ArrowUp':
-    case 'KeyW':
-    case 'KeyX':
-      e.preventDefault();
-      if (!e.repeat) engine.rotate(1);
+    case 'rotateCW':
+      engine.rotate(1);
       break;
-    case 'KeyZ':
-      e.preventDefault();
-      if (!e.repeat) engine.rotate(-1);
+    case 'rotateCCW':
+      engine.rotate(-1);
       break;
-    case 'Space':
-      e.preventDefault();
-      if (!e.repeat) engine.hardDrop();
+    case 'hold':
+      engine.hold();
       break;
-    case 'KeyC':
-    case 'ShiftLeft':
-    case 'ShiftRight':
-      e.preventDefault();
-      if (!e.repeat) engine.hold();
-      break;
-    case 'KeyB':
-      e.preventDefault();
-      if (!e.repeat) engine.activatePowerUp('bomb');
-      break;
-    case 'KeyE':
-      e.preventDefault();
-      if (!e.repeat) engine.activatePowerUp('laser');
-      break;
-    case 'KeyQ':
-      e.preventDefault();
-      if (!e.repeat) engine.activatePowerUp('chrono');
-      break;
-    case 'KeyF':
-      e.preventDefault();
-      if (!e.repeat) engine.activatePowerUp('gravity');
+    case 'bomb':
+    case 'laser':
+    case 'chrono':
+    case 'gravity':
+      engine.activatePowerUp(action);
       break;
     default:
       break;
@@ -524,33 +637,23 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('keyup', (e) => {
-  if (
-    e.code === 'ArrowLeft' ||
-    e.code === 'KeyA' ||
-    e.code === 'ArrowRight' ||
-    e.code === 'KeyD'
-  ) {
-    activeMovementKeys.delete(e.code);
-    syncHorizontalFromKeys();
-  } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
-    engine.setSoftDrop(false);
+  const action = keyActionMap.get(e.code);
+  if (action === 'moveLeft' || action === 'moveRight') {
+    if (heldKeys[action].delete(e.code)) syncHorizontalFromKeys();
+  } else if (action === 'softDrop') {
+    if (heldKeys.softDrop.delete(e.code) && heldKeys.softDrop.size === 0) {
+      engine.setSoftDrop(false);
+    }
   }
 });
 
-// Smart auto-pause when tab loses visibility or window blurs
+// Smart auto-pause when the tab is hidden or the window loses focus
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && engine.status === 'playing') {
-    activeMovementKeys.clear();
-    engine.setMoveInput(0, false);
-    engine.setSoftDrop(false);
-    pauseActiveGame();
-  }
+  if (document.hidden) autoPause();
 });
 
 window.addEventListener('blur', () => {
-  activeMovementKeys.clear();
-  engine.setMoveInput(0, false);
-  engine.setSoftDrop(false);
+  autoPause();
 });
 
 window.addEventListener('resize', () => {

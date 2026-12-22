@@ -65,7 +65,8 @@ function normalizeMode(mode) {
 
 function sanitizeName(name) {
   if (typeof name !== 'string') return 'CYBER_PILOT';
-  const trimmed = name.trim().replace(/\s+/g, ' ').slice(0, 20);
+  // eslint-disable-next-line no-control-regex
+  const trimmed = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().replace(/\s+/g, ' ').slice(0, 20);
   return trimmed.length > 0 ? trimmed : 'CYBER_PILOT';
 }
 
@@ -87,6 +88,40 @@ function sortEntries(entries, mode) {
     if (linesDiff !== 0) return linesDiff;
     return (a.createdAt || 0) - (b.createdAt || 0);
   });
+}
+
+/**
+ * Drops sprint entries that were stored with a non-positive time (saved by an
+ * earlier bug). Seed entries are always kept.
+ * @param {Array<object>} list
+ * @returns {Array<object>}
+ */
+function repairSprintEntries(list) {
+  return list.filter((entry) => entry && (entry.seeded === true || Number(entry.timeMs) > 0));
+}
+
+/**
+ * Returns true if `a` ranks better than `b` for the given mode.
+ * @returns {boolean}
+ */
+function isBetter(a, b, mode) {
+  if (!b) return true;
+  if (mode === 'sprint') return Number(a.timeMs) < Number(b.timeMs);
+  return (Number(a.score) || 0) > (Number(b.score) || 0);
+}
+
+/**
+ * Best non-seeded entry of a list (sprint: lowest timeMs > 0, others: highest score).
+ * @returns {object | null}
+ */
+function findPersonalBest(list, mode, excludeId = null) {
+  let best = null;
+  for (const entry of Array.isArray(list) ? list : []) {
+    if (!entry || entry.seeded === true || entry.id === excludeId) continue;
+    if (mode === 'sprint' && !(Number(entry.timeMs) > 0)) continue;
+    if (isBetter(entry, best, mode)) best = entry;
+  }
+  return best;
 }
 
 function generateId() {
@@ -167,11 +202,16 @@ export class LeaderboardService {
         return seeded;
       }
       const parsed = JSON.parse(raw);
-      return {
+      const storedSprint = Array.isArray(parsed?.sprint) ? parsed.sprint : [];
+      const data = {
         overdrive: Array.isArray(parsed?.overdrive) ? parsed.overdrive : [],
         classic: Array.isArray(parsed?.classic) ? parsed.classic : [],
-        sprint: Array.isArray(parsed?.sprint) ? parsed.sprint : [],
+        sprint: repairSprintEntries(storedSprint),
       };
+      if (data.sprint.length !== storedSprint.length) {
+        this._writeAll(data);
+      }
+      return data;
     } catch {
       const seeded = createSeedEntries();
       this._writeAll(seeded);
@@ -229,13 +269,30 @@ export class LeaderboardService {
   }
 
   /**
+   * Returns the player's best (non-seeded) entry for a mode, or null.
+   * Sprint: lowest timeMs > 0. Other modes: highest score.
+   *
+   * @param {'overdrive' | 'classic' | 'sprint'} [mode='overdrive']
+   * @returns {object | null}
+   */
+  getPersonalBest(mode = 'overdrive') {
+    const safeMode = normalizeMode(mode);
+    return findPersonalBest(this._readAll()[safeMode], safeMode);
+  }
+
+  /**
    * Submits a new score to local storage (and remote API if configured).
+   * Sprint submissions with `timeMs <= 0` are rejected with
+   * `Error('invalid_sprint_time')` before anything is written.
    *
    * @param {{ mode?: string, name?: string, score?: number, timeMs?: number, level?: number, lines?: number }} payload
-   * @returns {Promise<{ entries: Array<object>, id: string, entry: object, remote: boolean }>}
+   * @returns {Promise<{ entries: Array<object>, id: string, entry: object, remote: boolean, rank: number | null, isPersonalBest: boolean }>}
    */
   async submitScore({ mode = 'overdrive', name, score = 0, timeMs = 0, level = 1, lines = 0 } = {}) {
     const safeMode = normalizeMode(mode);
+    if (safeMode === 'sprint' && !(Math.round(Number(timeMs) || 0) > 0)) {
+      throw new Error('invalid_sprint_time');
+    }
     const id = generateId();
     const entry = {
       id,
@@ -249,6 +306,12 @@ export class LeaderboardService {
     };
 
     const all = this._readAll();
+    const previousBest = findPersonalBest(all[safeMode], safeMode);
+    const isPersonalBest = isBetter(entry, previousBest, safeMode);
+    const rankIn = (list, entryId) => {
+      const index = list.findIndex((item) => item && item.id === entryId);
+      return index >= 0 ? index + 1 : null;
+    };
     const updatedList = sortEntries([...(all[safeMode] || []), entry], safeMode).slice(
       0,
       MAX_ENTRIES_PER_MODE
@@ -275,11 +338,14 @@ export class LeaderboardService {
             const sortedRemote = sortEntries(remoteList, safeMode).slice(0, MAX_ENTRIES_PER_MODE);
             all[safeMode] = sortedRemote;
             this._writeAll(all);
+            const remoteId = payload?.id || id;
             return {
               entries: sortedRemote,
-              id: payload?.id || id,
+              id: remoteId,
               entry,
               remote: true,
+              rank: rankIn(sortedRemote, remoteId),
+              isPersonalBest,
             };
           }
         }
@@ -293,6 +359,8 @@ export class LeaderboardService {
       id,
       entry,
       remote: remoteSynced,
+      rank: rankIn(updatedList, id),
+      isPersonalBest,
     };
   }
 

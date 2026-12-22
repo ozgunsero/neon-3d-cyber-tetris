@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#050814"/>
+  <g filter="url(#glow)" fill="#00f3ff" fill-opacity="0.18" stroke="#00f3ff" stroke-width="2.5" stroke-linejoin="round">
+    <rect x="8" y="16" width="15" height="15" rx="2.5"/>
+    <rect x="24.5" y="16" width="15" height="15" rx="2.5"/>
+    <rect x="41" y="16" width="15" height="15" rx="2.5"/>
+    <rect x="24.5" y="32.5" width="15" height="15" rx="2.5" stroke="#ff00aa" fill="#ff00aa"/>
+  </g>
+</svg>

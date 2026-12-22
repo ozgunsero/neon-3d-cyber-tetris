@@ -207,7 +207,7 @@ export class AchievementManager {
   /**
    * Evaluates game events and state transitions against achievement criteria.
    *
-   * @param {string} eventType - e.g. 'lineClear', 'powerup', 'levelUp', 'sprintWin', 'gameOver', 'stateUpdate'
+   * @param {string} eventType - e.g. 'lineClear', 'powerUpTriggered', 'levelUp', 'sprintWin', 'gameOver', 'stateUpdate'
    * @param {object} [payload={}] - Event-specific metrics
    * @param {object} [state={}] - Current game state snapshot
    * @returns {Array<object>} Newly unlocked achievements in this evaluation.
@@ -227,7 +227,10 @@ export class AchievementManager {
       type === 'line_clear' ||
       type === 'tetris';
 
-    const clearedCount = Number(p.linesCleared ?? p.cleared ?? p.lines ?? (type === 'tetris' ? 4 : 0)) || 0;
+    // Engine 'lineClear' payload reports cleared rows as `count`; other names kept for compatibility.
+    const clearedCount = isLineEvent
+      ? Number(p.count ?? p.linesCleared ?? p.cleared ?? p.lines ?? (type === 'tetris' ? 4 : 0)) || 0
+      : 0;
     const totalLines = Number(s.lines ?? s.totalLines ?? 0) || 0;
 
     if (isLineEvent || totalLines > 0) {
@@ -248,13 +251,22 @@ export class AchievementManager {
     }
 
     // 3. Power-ups: bomb (demolition_expert), chrono (time_bender), laser (laser_surgeon)
+    // Engine emits 'powerUpTriggered' ({ type, count, affectedCells, ... }).
     const powerupType = String(p.type ?? p.powerup ?? p.powerupType ?? '').toLowerCase();
+    const isPowerUpEvent =
+      type === 'powerup' || type === 'powerupused' || type === 'poweruptriggered';
     const isBombEvent =
       type === 'bomb' ||
       type === 'bombexplode' ||
-      ((type === 'powerup' || type === 'powerupused') && powerupType === 'bomb');
+      (isPowerUpEvent && powerupType === 'bomb');
     if (isBombEvent) {
-      const destroyed = Number(p.blocksDestroyed ?? p.destroyed ?? p.blocks ?? p.count ?? 0) || 0;
+      const destroyed = Number(
+        p.blocksDestroyed ??
+          p.destroyed ??
+          p.blocks ??
+          p.count ??
+          (Array.isArray(p.affectedCells) ? p.affectedCells.length : 0)
+      ) || 0;
       if (destroyed > 0) {
         dirty = this._updateProgress('demolition_expert', destroyed, 'max', newlyUnlocked) || dirty;
       }
@@ -263,8 +275,9 @@ export class AchievementManager {
     const isChronoEvent =
       type === 'chrono' ||
       type === 'chronoactivated' ||
-      ((type === 'powerup' || type === 'powerupused') && powerupType === 'chrono') ||
-      Boolean(s.chronoActive);
+      (isPowerUpEvent && powerupType === 'chrono') ||
+      Boolean(s.chronoActive) ||
+      Number(s.activeEffects?.chronoRemaining) > 0;
     if (isChronoEvent) {
       dirty = this._updateProgress('time_bender', 1, 'max', newlyUnlocked) || dirty;
     }
@@ -272,7 +285,7 @@ export class AchievementManager {
     const isLaserEvent =
       type === 'laser' ||
       type === 'laserfired' ||
-      ((type === 'powerup' || type === 'powerupused') && powerupType === 'laser');
+      (isPowerUpEvent && powerupType === 'laser');
     if (isLaserEvent) {
       dirty = this._updateProgress('laser_surgeon', 1, 'max', newlyUnlocked) || dirty;
     }
@@ -290,7 +303,9 @@ export class AchievementManager {
         (Number(p.lines ?? s.lines ?? 0) >= 40 || p.won === true || p.victory === true));
 
     if (isSprintWinEvent) {
-      const elapsedMs = Number(p.timeMs ?? p.elapsedMs ?? s.sprintTimeMs ?? s.timeMs ?? Infinity);
+      const elapsedMs = Number(
+        p.sprintTimeMs ?? p.timeMs ?? p.elapsedMs ?? s.sprintTimeMs ?? s.timeMs ?? Infinity
+      );
       if (Number.isFinite(elapsedMs) && elapsedMs > 0 && elapsedMs < 120000) {
         dirty = this._updateProgress('sprint_runner', 1, 'max', newlyUnlocked) || dirty;
       }
