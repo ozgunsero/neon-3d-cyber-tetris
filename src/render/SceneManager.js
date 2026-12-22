@@ -1096,7 +1096,7 @@ export class SceneManager {
     const aspect = Math.max(1, width) / Math.max(1, height);
     let layout;
     if (aspect < 0.75) {
-      layout = { x: 6.55, scale: 0.72, halfHoriz: 8.0 };
+      layout = { x: 6.45, scale: 0.63, halfHoriz: 7.55 };
     } else if (aspect < 0.95) {
       layout = { x: 7.05, scale: 0.86, halfHoriz: 8.9 };
     } else {
@@ -1546,9 +1546,12 @@ export class SceneManager {
       window.matchMedia('(pointer: coarse)').matches;
     const isCompact = safeWidth <= 900 || isCoarse;
 
-    // Reserve exact screen space for top HUD and bottom Overdrive / Touch Controls
-    const topPx = safeWidth <= 640 ? 118 : 78;
-    const bottomPx = isCompact ? 196 : 118;
+    // Reserve screen space for the top HUD and bottom Overdrive / Touch Controls.
+    // Prefer the measured HUD insets (see setViewportInsets); fall back to estimates.
+    const insets = this._viewportInsets;
+    const margin = 10;
+    const topPx = insets ? insets.top + margin : safeWidth <= 640 ? 118 : 78;
+    const bottomPx = insets ? insets.bottom + margin : isCompact ? 196 : 118;
     const topFrac = Math.min(0.24, topPx / safeHeight);
     const bottomFrac = Math.min(0.36, bottomPx / safeHeight);
     const safeVertFrac = Math.max(0.42, 1 - topFrac - bottomFrac);
@@ -1556,9 +1559,9 @@ export class SceneManager {
     const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
     const halfTan = Math.tan(vFovRad * 0.5);
 
-    // Total board height including top bar, bottom pedestal and the first
-    // two buffer rows above the frame (~23.6 units) so spawn/top-out stays visible
-    const halfVert = (23.6 / safeVertFrac) * 0.5;
+    // Total board height including top bar, bottom pedestal and one buffer
+    // row above the frame (~22.8 units) so spawn/top-out stays visible
+    const halfVert = (22.8 / safeVertFrac) * 0.5;
     const distForHeight = halfVert / halfTan;
 
     // Board + Hold/Next spans roughly [-9.6, 9.6] horizontally
@@ -1757,6 +1760,24 @@ export class SceneManager {
 
     // Render via EffectComposer
     this.composer.render();
+  }
+
+  /**
+   * Sets the measured screen space (CSS px) covered by the HUD at the top and
+   * bottom, so the board fills the remaining area. Pass null to use estimates.
+   * @param {{top:number,bottom:number}|null} insets
+   */
+  setViewportInsets(insets) {
+    const next =
+      insets && insets.top + insets.bottom > 0
+        ? { top: Math.max(0, Math.round(insets.top)), bottom: Math.max(0, Math.round(insets.bottom)) }
+        : null;
+    const prev = this._viewportInsets;
+    if ((prev && next && prev.top === next.top && prev.bottom === next.bottom) || (!prev && !next)) return;
+    this._viewportInsets = next;
+    if (this.isDisposed) return;
+    const { width, height } = this._getContainerSize();
+    this._updateCameraFraming(width, height);
   }
 
   resize() {

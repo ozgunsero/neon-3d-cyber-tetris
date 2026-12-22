@@ -656,8 +656,43 @@ window.addEventListener('blur', () => {
   autoPause();
 });
 
+// Measure how much of the screen the HUD covers so the camera can frame the
+// board in the space that is actually free.
+function updateViewportInsets() {
+  const top = document.querySelector('.hud-topline');
+  const bottom = document.querySelector('.hud-bottom');
+  const layer = document.querySelector('.hud-layer');
+  if (!top || !bottom || !layer || layer.hidden || layer.offsetParent === null) {
+    sceneManager.setViewportInsets(null);
+    return;
+  }
+  // .hud-topline is `display: contents` on desktop, so measure its visible parts.
+  const topParts = [...top.querySelectorAll('.hud-top-left > *, .hud-stats-bar, .hud-top-right')].filter(
+    (el) => el.offsetParent !== null,
+  );
+  const topBottom = topParts.length ? Math.max(...topParts.map((el) => el.getBoundingClientRect().bottom)) : 0;
+  const bottomRect = bottom.getBoundingClientRect();
+  const visibleBottom = [...bottom.children].filter((el) => el.offsetParent !== null);
+  const bottomTop = visibleBottom.length
+    ? Math.min(...visibleBottom.map((el) => el.getBoundingClientRect().top))
+    : window.innerHeight;
+  sceneManager.setViewportInsets({
+    top: topBottom,
+    bottom: Math.max(0, window.innerHeight - (visibleBottom.length ? bottomTop : bottomRect.bottom)),
+  });
+}
+
+if (typeof ResizeObserver === 'function') {
+  const hudObserver = new ResizeObserver(() => updateViewportInsets());
+  for (const sel of ['.hud-layer', '.hud-topline', '.hud-bottom', '.overdrive-dock', '.touch-controls']) {
+    const el = document.querySelector(sel);
+    if (el) hudObserver.observe(el);
+  }
+}
+
 window.addEventListener('resize', () => {
   sceneManager.resize();
+  updateViewportInsets();
 });
 
 // Show initial main menu & sync idle backdrop

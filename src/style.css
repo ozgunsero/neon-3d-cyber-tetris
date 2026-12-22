@@ -267,11 +267,6 @@ input:focus-visible {
   width: 100%;
 }
 
-/* Desktop: the wrapper is transparent to the .hud-top grid */
-.hud-topline {
-  display: contents;
-}
-
 .hud-top-left,
 .hud-top-right {
   display: flex;

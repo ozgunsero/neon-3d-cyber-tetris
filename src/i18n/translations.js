@@ -9,7 +9,7 @@ export const TRANSLATIONS = {
       title: 'NEON 3D CYBER-TETRIS',
       subtitle: 'ULTIMATE OVERDRIVE EDITION',
       tagline: 'Üç boyutlu, neon ışıklı Tetris.',
-      version: 'v1.1 OVERDRIVE',
+      version: 'v1.1.1 OVERDRIVE',
     },
     menu: {
       play: 'OYNA',
@@ -305,7 +305,7 @@ export const TRANSLATIONS = {
       title: 'NEON 3D CYBER-TETRIS',
       subtitle: 'ULTIMATE OVERDRIVE EDITION',
       tagline: 'Three-dimensional Tetris in neon.',
-      version: 'v1.1 OVERDRIVE',
+      version: 'v1.1.1 OVERDRIVE',
     },
     menu: {
       play: 'PLAY',
